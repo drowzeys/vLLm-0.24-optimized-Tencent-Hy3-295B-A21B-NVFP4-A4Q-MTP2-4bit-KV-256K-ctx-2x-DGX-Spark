@@ -59,14 +59,30 @@ Replicates [joeynyc/Hy3-295B-NVFP4-2x-DGX-Spark](https://github.com/joeynyc/Hy3-
 (below) uses Tencent's `:opensource` names and needs the `overlays/` parsers.
 The launcher switches automatically via `MODEL=0xsero|libertai`.
 
-**MTP on this lane: blocked (honest negative).** The eh_proj quant fix
-([vllm#47792](https://github.com/vllm-project/vllm/pull/47792) equivalent, ctor +
-tuple call-site) loads and serves, but output degenerates into repetition with
-11–26% acceptance — with both `draft_tensor_parallel_size=1` and full-TP draft —
-a quant-loader skew in public nvcr 26.06 vs the self-built playbook image the fix
-was written for. The A4Q lane below keeps the working MTP (+55% on its own
-baseline). Next attempt: build the [NVIDIA dgx-spark-playbooks](https://github.com/NVIDIA/dgx-spark-playbooks)
-image where the MTP fix is known-good, and stack it on this lane's speed.
+### MTP on this lane — root cause isolated, final status (campaign closed 2026-07-08)
+
+The corruption is **not** the image or the eh_proj fix — it is a
+**`turboquant_k8v4` KV × MTP draft-layer interaction**. Discriminating A/Bs
+(eugr/spark-vllm nightly, identical config except the KV dtype):
+
+| Config | C1 tok/s | Output |
+|---|---:|---|
+| turboquant, no MTP (**standing**) | **22–23** | ✅ coherent |
+| fp8 KV + MTP k=2 (160K max) | 13–15 | ✅ coherent |
+| turboquant + MTP k=2 | **30.4–33.6** | ❌ repetition garbage |
+| turboquant + MTP, **v0.25 nightly + `VLLM_USE_V2_MODEL_RUNNER=1`** | 30+ burst | ⚰️ engine dies at first decodes |
+
+The Model-Runner-V2 run is the tantalizing one: upstream
+[#47609](https://github.com/vllm-project/vllm/pull/47609) (a TQ cache-shape fix
+for mixed layouts) appears to fix the corruption itself — acceptance jumped to
+**mean length 2.25, 62.5% draft acceptance** (the best measured on this model) with
+no repetition in the accepted stream — but MRV2's GB10 execution path then kills
+the engine within the first requests (`RPC call to sample_tokens timed out` +
+CUDA errors, reproduced twice). **Re-test at v0.25 stable**; if MRV2 stabilizes
+on GB10, turboquant + MTP ≈ 30 tok/s coherent is the projected result.
+
+Also tested: draft-free `ngram` speculation on turboquant (would dodge the bug
+entirely) — the eugr V1 runner 500s on ngram requests for this model; not pursued.
 
 ---
 
