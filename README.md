@@ -1,4 +1,4 @@
-# Tencent Hy3 295B-A21B (NVFP4) on 2× DGX Spark — vLLM 0.24 + A4Q + **MTP k=2 fixed** + 4-bit KV + 256K ctx
+# Tencent Hy3 295B-A21B (NVFP4) on 2× DGX Spark — vLLM: 23 tok/s graphs build + A4Q/MTP lane + 4-bit KV + 256K ctx
 
 Serving recipe, the **MTP loader fix**, and measured benchmarks for
 **[LibertAIDAI/Hy3-NVFP4](https://huggingface.co/LibertAIDAI/Hy3-NVFP4)** — a
@@ -13,6 +13,62 @@ on a **2× NVIDIA DGX Spark (GB10, sm_121a)** cluster at tensor-parallel 2, with
 Image: **`ghcr.io/drowzeys/vllm-024-puzzle-a4q:fi614`** (vLLM 0.24 aeon lineage +
 jethac FlashInfer 0.6.13, CUDA 13, aarch64 — same image as the
 [Puzzle-75B single-Spark build](https://github.com/drowzeys/vLLm-0.24-optimized-NVIDIA-Nemotron-Lab-Puzzle-75B-A9B-A4Q-MTP3-NVFP4-KV-2.7M-Pool-Single-DGX-Spark)).
+
+## ⚡ UPDATE (2026-07-08): 23 tok/s build — CUDA graphs + TurboQuant on the nvcr image
+
+The current standing config replaces the marlin/eager lane below with a
+**graphs-enabled** stack and nearly doubles single-stream decode:
+
+![Build evolution](charts/build-evolution.png)
+
+![Concurrency scaling](charts/concurrency.png)
+
+**Config** (`scripts/hy3-0xsero-serve.sh`): [0xSero/Hy3-299B-NVFP4](https://huggingface.co/0xSero/Hy3-299B-NVFP4)
+(compressed-tensors `nvfp4-pack-quantized`, 158 GB) on public
+**`nvcr.io/nvidia/vllm:26.06-py3`** — **CUDA graphs ON** (no `--enforce-eager`),
+`--kv-cache-dtype turboquant_k8v4` (mainline sub-8-bit KV that actually runs on
+sm_121), `--block-size 64`, 256K ctx, **GMU 0.85**, fp32 router-bias mod
+([vllm#47777](https://github.com/vllm-project/vllm/issues/47777)) applied at launch.
+Replicates [joeynyc/Hy3-295B-NVFP4-2x-DGX-Spark](https://github.com/joeynyc/Hy3-295B-NVFP4-2x-DGX-Spark)
+(his ~26 tok/s runs GMU 0.88 on a self-built playbook image).
+
+**Measured (2× GB10, TP=2, temp 0, warm engine, 256-tok completions):**
+
+| Metric | Value |
+|---|---|
+| C1 decode (3 runs) | **22.2 / 22.3 / 22.4 tok/s** (peak probe 23.0) |
+| C2 / C4 aggregate | 32.3 (16.1/req) / **45.7 (11.4/req)** |
+| KV pool | 300,544 tokens @ 256K max ctx, GMU 0.85 |
+| TTFT | 5.6 s @ 6K tok · 15.7 s @ 18K tok prefill |
+| Prefix cache | **52% TTFT cut** on a repeated system prompt |
+| Coherence / tools | 847×293 = 248,171 ✓ · structured `tool_calls` ✓ |
+
+**The two fixes that made it load** (it hard-crashed twice without them):
+
+1. **The layering trick** (`overlays-nvcr/compressed_tensors_moe_w4a4_nvfp4.py`,
+   bind-mounted): `gc.collect()` + `torch.cuda.empty_cache()` appended to
+   `process_weights_after_loading` — releases each MoE layer's marlin-repack
+   scratch immediately so the caching allocator never balloons the 121 GB unified
+   pool across 80+ layers. Without it, the worker rank died (exit 255) ~2 min
+   into repack, twice. With it: clean load. No reboots, no GMU raise.
+2. **Page-cache drop pre-launch** (in the launcher): `sync; echo 3 > /proc/sys/vm/drop_caches`
+   after the 158 GB weight read.
+
+**Tokenizer gotcha:** 0xSero's tokenizer uses the *old* hy_v3 token names
+(`<think>`), so the image's stock parsers just work; the LibertAI checkpoint
+(below) uses Tencent's `:opensource` names and needs the `overlays/` parsers.
+The launcher switches automatically via `MODEL=0xsero|libertai`.
+
+**MTP on this lane: blocked (honest negative).** The eh_proj quant fix
+([vllm#47792](https://github.com/vllm-project/vllm/pull/47792) equivalent, ctor +
+tuple call-site) loads and serves, but output degenerates into repetition with
+11–26% acceptance — with both `draft_tensor_parallel_size=1` and full-TP draft —
+a quant-loader skew in public nvcr 26.06 vs the self-built playbook image the fix
+was written for. The A4Q lane below keeps the working MTP (+55% on its own
+baseline). Next attempt: build the [NVIDIA dgx-spark-playbooks](https://github.com/NVIDIA/dgx-spark-playbooks)
+image where the MTP fix is known-good, and stack it on this lane's speed.
+
+---
 
 ## Results
 
